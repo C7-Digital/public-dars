@@ -167,7 +167,7 @@ command: generate: {
 
 	// A non-200 body is an error object, not the releases list. Guard the
 	// unmarshal so it never feeds a struct into `#Parsed.raw` (a list), which
-	// would abort the command before `guard` could report it.
+	// would abort the command before the errors below could report it.
 	_ok200: fetch.response.statusCode == 200
 	_raw:   [ if _ok200 {json.Unmarshal(fetch.response.body)}, []][0]
 
@@ -179,14 +179,25 @@ command: generate: {
 	// said `dars.toml`.
 	_md: #Marked & {text: readme.contents}
 
-	// Never rewrite README from a failed fetch: a non-200 list would be empty,
-	// marking every version "_unreleased_". Abort before the write instead.
-	guard: exec.Run & {cmd: ["sh", "-c", [
-		if !_ok200 {"echo '::error::GitHub Releases API returned HTTP \(fetch.response.statusCode); not rewriting README.md' >&2; exit 1"},
-		if !_md.ok {"echo '::error::README.md needs exactly one BEGIN/END marker pair to splice into' >&2; exit 1"},
-		"exit 0"][0]]}
+	// Never rewrite README from a failed fetch (a non-200 list is empty, marking
+	// every version "_unreleased_") or from a malformed README. Report the HTTP
+	// status AND body, like `check`: the body carries GitHub's
+	// `message`/`documentation_url`. Printing it through `cli.Print` rather than
+	// a shell `echo` is deliberate — the rate-limit body contains a `'`, which
+	// would break a single-quoted `echo`; `gate` only exits.
+	_errors: list.Concat([
+		[ if !_ok200 {"::error::GitHub Releases API returned HTTP \(fetch.response.statusCode); not rewriting README.md; body: \(fetch.response.body)"}],
+		[ if !_md.ok {"::error::README.md needs exactly one BEGIN/END marker pair to splice into"}],
+	])
 
-	write: file.Create & {$after: guard, filename: "README.md", contents: _md.head + _block + _md.tail}
+	report: cli.Print & {text: strings.Join(_errors, "\n")}
+
+	gate: exec.Run & {
+		$after: report
+		cmd: ["sh", "-c", "exit \([ if len(_errors) > 0 {"1"}, "0"][0])"]
+	}
+
+	write: file.Create & {$after: gate, filename: "README.md", contents: _md.head + _block + _md.tail}
 	done:  cli.Print & {$after: write, text: "wrote README.md (\(len(streams)) streams)"}
 }
 
