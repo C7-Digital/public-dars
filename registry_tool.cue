@@ -28,6 +28,21 @@ import (
 _repo: "C7-Digital/public-dars"
 _api:  "https://api.github.com/repos/\(_repo)/releases?per_page=100"
 
+// The Releases API request headers. Unauthenticated the API allows 60 requests
+// per hour per IP — shared across every GitHub Actions runner on that IP — so a
+// scheduled run reliably gets a JSON error object instead of the releases list,
+// which then clashes with `#Parsed.raw`'s list type at json:1:1. With
+// GITHUB_TOKEN the limit is 5,000/hour. The token is optional: a local run
+// without one still works, just rate-limited at 60/hour.
+#apiHeader: {
+	token: string | null
+	_t:    [ if token != null {token}, ""][0]
+	out: {
+		"User-Agent": "public-dars-registry"
+		if _t != "" {Authorization: "Bearer \(_t)"}
+	}
+}
+
 _begin: "<!-- BEGIN GENERATED — edit dars.cue, not this block -->"
 _end:   "<!-- END GENERATED -->"
 
@@ -146,10 +161,17 @@ _end:   "<!-- END GENERATED -->"
 // ── The commands ────────────────────────────────────────────────────────────
 
 command: generate: {
-	fetch:  http.Get & {url: _api, request: header: "User-Agent": "public-dars-registry"}
+	tok:    os.Getenv & {GITHUB_TOKEN: string | null}
+	fetch:  http.Get & {url: _api, request: header: (#apiHeader & {token: tok.GITHUB_TOKEN}).out, response: body: string}
 	readme: file.Read & {filename: "README.md", contents: string}
 
-	_block: (#Block & {byStream: (#ByStream & {parsed: (#Parsed & {raw: json.Unmarshal(fetch.response.body)}).out}).out}).out
+	// A non-200 body is an error object, not the releases list. Guard the
+	// unmarshal so it never feeds a struct into `#Parsed.raw` (a list), which
+	// would abort the command before `guard` could report it.
+	_ok200: fetch.response.statusCode == 200
+	_raw:   [ if _ok200 {json.Unmarshal(fetch.response.body)}, []][0]
+
+	_block: (#Block & {byStream: (#ByStream & {parsed: (#Parsed & {raw: _raw}).out}).out}).out
 
 	// A marker that does not match leaves `head` holding the WHOLE file, so the
 	// block would be appended rather than replacing anything and the README
@@ -157,18 +179,30 @@ command: generate: {
 	// said `dars.toml`.
 	_md: #Marked & {text: readme.contents}
 
-	guard: exec.Run & {cmd: ["sh", "-c", [ if _md.ok {"exit 0"},
-		"echo '::error::README.md needs exactly one BEGIN/END marker pair to splice into' >&2; exit 1"][0]]}
+	// Never rewrite README from a failed fetch: a non-200 list would be empty,
+	// marking every version "_unreleased_". Abort before the write instead.
+	guard: exec.Run & {cmd: ["sh", "-c", [
+		if !_ok200 {"echo '::error::GitHub Releases API returned HTTP \(fetch.response.statusCode); not rewriting README.md' >&2; exit 1"},
+		if !_md.ok {"echo '::error::README.md needs exactly one BEGIN/END marker pair to splice into' >&2; exit 1"},
+		"exit 0"][0]]}
 
 	write: file.Create & {$after: guard, filename: "README.md", contents: _md.head + _block + _md.tail}
 	done:  cli.Print & {$after: write, text: "wrote README.md (\(len(streams)) streams)"}
 }
 
 command: check: {
-	fetch:  http.Get & {url: _api, request: header: "User-Agent": "public-dars-registry"}
+	tok:    os.Getenv & {GITHUB_TOKEN: string | null}
+	fetch:  http.Get & {url: _api, request: header: (#apiHeader & {token: tok.GITHUB_TOKEN}).out, response: body: string}
 	readme: file.Read & {filename: "README.md", contents: string}
 
-	_parsed: (#Parsed & {raw: json.Unmarshal(fetch.response.body)}).out
+	// A non-200 means the body is an error object, not the releases list. Guard
+	// the unmarshal so it never feeds a struct into `#Parsed.raw` (a list), and
+	// report the HTTP status and body instead of CUE's "mismatched types" at
+	// json:1:1 — the cryptic failure a rate-limited run produced before.
+	_ok200: fetch.response.statusCode == 200
+	_raw:   [ if _ok200 {json.Unmarshal(fetch.response.body)}, []][0]
+
+	_parsed: (#Parsed & {raw: _raw}).out
 	_block:  (#Block & {byStream: (#ByStream & {parsed: _parsed}).out}).out
 
 	// The failure this registry exists to prevent — and the one that put c7-lei
@@ -185,14 +219,19 @@ command: check: {
 	_wanted: (#Marked & {text: _block}).inner
 	_stale:  _md.ok && _md.inner != _wanted
 
-	_errors: list.Concat([
+	// When the fetch itself failed, report only that: every map check below
+	// would fire spuriously against an empty release list.
+	_mapErrors: list.Concat([
 		[ for t in _undeclared {"::error::`\(t)` is published but its stream is not declared in dars.cue"}],
 		[ for t in _unparsable {"::error::`\(t)` has a version that is not <major>.<minor>.<patch>"}],
 		[ if !_md.ok {"::error::README.md needs exactly one BEGIN/END marker pair"}],
 		[ if _stale {"::error::README.md's generated block is stale — run `cue cmd generate`"}],
 	])
+	_errors: [ if _ok200 {_mapErrors}, [
+		"::error::GitHub Releases API returned HTTP \(fetch.response.statusCode); body: \(fetch.response.body)",
+	]][0]
 
-	_notices: [ for sid, _ in streams
+	_notices: [ if _ok200 for sid, _ in streams
 		if len([ for p in _parsed if p.stream == sid {p}]) == 0 {
 			"::notice::`\(sid)` is declared but has never been released"
 		}]
